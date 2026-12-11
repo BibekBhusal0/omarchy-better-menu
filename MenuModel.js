@@ -653,6 +653,32 @@ function calcEvaluate(query) {
   }
 }
 
+// Parses tab-separated records from `omarchy-menu-keybindings --records`:
+// "<display>\t<dispatcher>\t<arg>". Keeps any literal tabs inside <arg>.
+function parseKeybindingsRecords(raw) {
+  var lines = String(raw || "").split("\n");
+  var entries = [];
+  var options = [];
+  for (var i = 0; i < lines.length; i++) {
+    var line = lines[i];
+    if (!line) continue;
+    var firstTab = line.indexOf("\t");
+    if (firstTab < 0) {
+      entries.push({ label: line, dispatcher: "", arg: "" });
+      options.push(line);
+      continue;
+    }
+    var label = line.slice(0, firstTab);
+    var rest = line.slice(firstTab + 1);
+    var secondTab = rest.indexOf("\t");
+    var dispatcher = secondTab < 0 ? rest : rest.slice(0, secondTab);
+    var arg = secondTab < 0 ? "" : rest.slice(secondTab + 1);
+    entries.push({ label: label, dispatcher: dispatcher, arg: arg });
+    options.push(label);
+  }
+  return { entries: entries, options: options };
+}
+
 if (typeof module !== "undefined") {
   module.exports = {
     guardReaders: GUARD_READERS,
@@ -683,5 +709,6 @@ if (typeof module !== "undefined") {
     searchScore: searchScore,
     calcEvaluate: calcEvaluate,
     displayRow: displayRow,
+    parseKeybindingsRecords: parseKeybindingsRecords,
   };
 }

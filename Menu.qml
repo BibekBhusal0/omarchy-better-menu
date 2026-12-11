@@ -1,8 +1,10 @@
 import Quickshell
+import Quickshell.Hyprland
 import Quickshell.Io
 import Quickshell.Wayland
 import QtQuick
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "MenuModel.js" as MenuModel
 import "FuzzySearch.js" as FuzzySearch
@@ -29,7 +31,9 @@ Item {
     }
     if (payload.fontFamily)
       root.fontFamily = payload.fontFamily;
-    if (payload.mode === "select" || payload.mode === "input") {
+    if (payload.mode === "keybindings") {
+      root.openKeybindings();
+    } else if (payload.mode === "select" || payload.mode === "input") {
       root.openDmenu(payload);
     } else {
       if (!root.appLibrary)
@@ -44,6 +48,7 @@ Item {
 
   function refresh() {
     root.loadConfigs();
+    root.refreshKeybindings();
     return "ok";
   }
 
@@ -61,9 +66,14 @@ Item {
   property var userMenuItems: []
   property bool opened: false
   property string mode: "menu"
-  readonly property bool dmenuActive: mode === "select" || mode === "input"
+  readonly property bool dmenuActive: mode === "select" || mode === "input" || mode === "keybindings"
   property string dmenuPrompt: ""
   property var dmenuOptions: []
+  property string keybindingsRaw: ""
+  property var keybindingsEntries: []
+  property var keybindingsOptions: []
+  property bool keybindingsLoaded: false
+  property bool keybindingsRefreshPending: false
   property string selectionFile: ""
   property string doneFile: ""
   property int dmenuWidth: 300
@@ -89,6 +99,9 @@ Item {
   property var fallbackHiddenIds: ({})
   property string fallbackConfiguredHides: ""
   property string searchEngineRaw: ""
+  property string defaultAgentRaw: ""
+  property string agentDirectoryRaw: ""
+  property bool sendToAgentEnabled: true
 
   function fallbackBase() {
     var base = String(root.omarchyPath || "");
@@ -96,8 +109,8 @@ Item {
   }
   function fallbackDesktops() {
     return [Quickshell.env("XDG_CURRENT_DESKTOP"), Quickshell.env("XDG_SESSION_DESKTOP"), Quickshell.env("DESKTOP_SESSION")].filter(function (v) {
-        return String(v || "").length > 0;
-      }).join(":");
+      return String(v || "").length > 0;
+    }).join(":");
   }
   function fallbackIsHidden(entry) {
     var id = String((entry && entry.id) || "");
@@ -149,8 +162,8 @@ Item {
     Quickshell.execDetached([root.fallbackBase() + "/bin/omarchy-remove-launcher-entry", id, String(label || id)]);
   }
   function refreshAppsIfLoaded() {
-    if (root.providersLoaded["apps"])
-      root.mergeAppRows();
+    root.providersLoaded["apps"] = true;
+    root.mergeAppRows();
   }
   function loadFallbackHides(rawText) {
     var next = ({});
@@ -202,6 +215,55 @@ Item {
     return template.replace("%s", encodeURIComponent(query).replace(/'/g, "%27"));
   }
 
+  function configBool(value, fallback) {
+    if (typeof value === "boolean")
+      return value;
+    var text = String(value === undefined || value === null ? "" : value).trim().toLowerCase();
+    if (text === "true" || text === "1")
+      return true;
+    if (text === "false" || text === "0")
+      return false;
+    return fallback;
+  }
+
+  // The default agent's own row in the shipped menu carries the label and icon
+  // Omarchy uses for it, so the bottom row matches the Setup > Defaults entry
+  // instead of hardcoding a second copy of the agent list.
+  function agentEntry() {
+    var id = String(root.defaultAgentRaw || "").trim();
+    return id ? root.item("setup.default.agent." + id) : null;
+  }
+  function agentName() {
+    var entry = root.agentEntry();
+    var fallback = String(root.defaultAgentRaw || "").trim();
+    return entry && entry.label ? entry.label : fallback;
+  }
+
+  // Blank or "~" means the home directory. Relative paths hang off home so
+  // the setting stays portable across machines.
+  function agentDirectory() {
+    var raw = String(root.agentDirectoryRaw || "").trim();
+    var home = Quickshell.env("HOME");
+    if (raw.length === 0 || raw === "~")
+      return home;
+    if (raw.indexOf("~/") === 0)
+      return home + raw.slice(1);
+    if (raw.charAt(0) === "/")
+      return raw;
+    return home + "/" + raw;
+  }
+  function agentCommand(query) {
+    var home = Quickshell.env("HOME");
+    var dir = root.agentDirectory();
+    var command = "cd " + Util.shellQuote(dir) + " 2>/dev/null || cd " + Util.shellQuote(home) + "; ";
+    // omarchy-agent moves a launch whose PWD is exactly $HOME into ~/Work.
+    // A start directory of home has to stay home, and $HOME/ names the same
+    // place without matching that check.
+    command += "if [ \"$PWD\" = " + Util.shellQuote(home) + " ]; then export PWD=" + Util.shellQuote(home + "/") + "; fi; ";
+    command += "omarchy agent prompt " + Util.shellQuote(query);
+    return command;
+  }
+
   FileView {
     id: fallbackHidesFile
     path: root.fallbackBase() + "/default/omarchy/launcher.hides"
@@ -237,13 +299,19 @@ Item {
   }
   function loadEngineConfig(rawText) {
     var value = "";
+    var agentDirectory = "";
+    var sendToAgent = true;
     try {
       var parsed = JSON.parse(String(rawText || ""));
       if (parsed && typeof parsed.searchEngine === "string")
         value = parsed.searchEngine.trim();
-    } catch (e) {
-    }
+      if (parsed && typeof parsed.agentDirectory === "string")
+        agentDirectory = parsed.agentDirectory.trim();
+      sendToAgent = root.configBool(parsed && parsed.sendToAgent, true);
+    } catch (e) {}
     root.searchEngineRaw = value;
+    root.agentDirectoryRaw = agentDirectory;
+    root.sendToAgentEnabled = sendToAgent;
   }
   property bool deleteConfirmOpen: false
   property var deleteTarget: null
@@ -254,14 +322,14 @@ Item {
   // Bound to the central [menu] section in shell.toml via Color.qml.
   // Each color already includes its alpha companion (composed in the
   // singleton), so consumers can drop them straight into a Rectangle.
-  property color background: Color.menu.background
-  property color foreground: Color.menu.text
-  property color border: Color.menu.border
+  property color background: Commons.Color.menu.background
+  property color foreground: Commons.Color.menu.text
+  property color border: Commons.Color.menu.border
   property var borderSpec: Border.surfaceSpec("menu", "border", border, Math.max(1, Style.space(2)))
-  property color scrim: Color.menu.scrim
-  property color selectedBackground: Color.menu.selectedBackground
-  property color selectedText: Color.menu.selectedText
-  property color selectedBorder: Color.menu.selectedBorder
+  property color scrim: Commons.Color.menu.scrim
+  property color selectedBackground: Commons.Color.menu.selectedBackground
+  property color selectedText: Commons.Color.menu.selectedText
+  property color selectedBorder: Commons.Color.menu.selectedBorder
   property var selectedBorderSpec: Border.surfaceSpec("menu", "selected-border", selectedBorder, 0)
   readonly property real rowReservedBorderLeft: Border.left(selectedBorderSpec)
   readonly property real rowReservedBorderRight: Border.right(selectedBorderSpec)
@@ -288,7 +356,7 @@ Item {
     var full = rows * root.gridCellHeight + (rows - 1) * root.rowSpacing;
     return Math.min(full, root.availableRowsHeight());
   }
-  property int cardWidth: Math.min(root.dmenuActive ? Style.space(root.dmenuWidth) : ((root.activeMenu === "trigger.capture.screenrecord" || root.activeMenu === "style.font") ? Style.space(520) : (root.activeMenu === "apps" ? Style.space(640) : Style.space(300))), panel.width - Style.gapsOut * 2)
+  property int cardWidth: Math.min(root.dmenuActive ? Style.space(root.dmenuWidth) : ((root.activeMenu === "trigger.capture.screenrecord" || root.activeMenu === "appearance.font" || root.activeMenu === "update.kernel") ? Style.space(520) : (root.activeMenu === "apps" ? Style.space(640) : Style.space(300))), panel.width - Style.gapsOut * 2)
   property int visibleRowsHeight: root.dmenuActive ? dmenuRowListHeight(layoutSerial, displayModel.count, filterText) : (root.isAppsGrid ? root.gridRowsHeight() : rowListHeight(layoutSerial, displayModel.count, filterText, searchDivider))
   property int cardHeight: root.dmenuActive ? Math.min(contentMargin * 2 + headerHeight + (mode === "input" ? 0 : contentSpacing + visibleRowsHeight), panel.height - Style.gapsOut * 2) : Math.min(contentMargin * 2 + headerHeight + contentSpacing + visibleRowsHeight, panel.height - Style.gapsOut * 2)
 
@@ -457,6 +525,13 @@ Item {
     root.itemOrder = mergedMenu.itemOrder;
     root.rowsLoaded = true;
     root.evaluateGuards();
+
+    // If there's a pending open request, execute it now that configs are loaded
+    if (root.pendingInitialMenu && root.pendingInitialMenu !== "root" && !root.opened) {
+      var menu = root.pendingInitialMenu;
+      root.pendingInitialMenu = "root";
+      root.openRoute(menu);
+    }
     if (root.opened) {
       root.rebuildDisplay();
       if (!root.dmenuActive) {
@@ -512,26 +587,25 @@ Item {
       try {
         if (entry.keywords && typeof entry.keywords.join === "function")
           aliases = aliases.concat(entry.keywords);
-      } catch (e) {
-      }
+      } catch (e) {}
       appRows.push({
-          "id": "apps." + appId,
-          "parent": "apps",
-          "kind": "app",
-          "icon": "",
-          "appIcon": String(entry.icon || ""),
-          "appId": appId,
-          "label": useLib ? root.appLibrary.entryName(entry) : root.fallbackName(entry),
-          "title": "",
-          "target": "",
-          "description": subtext,
-          "action": "",
-          "provider": "",
-          "aliases": aliases,
-          "when": "",
-          "checked": "",
-          "order": 0
-        });
+        "id": "apps." + appId,
+        "parent": "apps",
+        "kind": "app",
+        "icon": "",
+        "appIcon": String(entry.icon || ""),
+        "appId": appId,
+        "label": useLib ? root.appLibrary.entryName(entry) : root.fallbackName(entry),
+        "title": "",
+        "target": "",
+        "description": subtext,
+        "action": "",
+        "provider": "",
+        "aliases": aliases,
+        "when": "",
+        "checked": "",
+        "order": 0
+      });
     }
     var merged = MenuModel.mergeAppRows(root.items, root.itemOrder, appRows);
     root.items = merged.items;
@@ -586,21 +660,21 @@ Item {
         rowId += "-";
       takenIds[rowId] = true;
       providerRows.push({
-          "id": rowId,
-          "parent": menuId,
-          "kind": "action",
-          "icon": (value === current) ? "✓" : (spec.icon || ""),
-          "label": label,
-          "title": "",
-          "target": "",
-          "description": "",
-          "action": spec.actionFor(value),
-          "provider": "",
-          "aliases": [],
-          "when": "",
-          "checked": "",
-          "order": 0
-        });
+        "id": rowId,
+        "parent": menuId,
+        "kind": "action",
+        "icon": (value === current) ? "✓" : (spec.icon || ""),
+        "label": label,
+        "title": "",
+        "target": "",
+        "description": "",
+        "action": spec.actionFor(value),
+        "provider": "",
+        "aliases": [],
+        "when": "",
+        "checked": "",
+        "order": 0
+      });
     }
     var merged = MenuModel.swapProviderRows(root.items, root.itemOrder, menuId, providerRows);
     root.items = merged.items;
@@ -768,22 +842,22 @@ Item {
       if (query && label.toLowerCase().indexOf(query) < 0 && detail.toLowerCase().indexOf(query) < 0)
         continue;
       displayModel.append({
-          "itemId": "dmenu." + i,
-          "kind": "dmenu",
-          "icon": icon,
-          "iconFont": "",
-          "appIcon": "",
-          "appId": "",
-          "label": label,
-          "target": "",
-          "detail": detail,
-          "path": "",
-          "childCount": 0,
-          "action": "",
-          "provider": "",
-          "score": i,
-          "section": ""
-        });
+        "itemId": "dmenu." + i,
+        "kind": "dmenu",
+        "icon": icon,
+        "iconFont": "",
+        "appIcon": "",
+        "appId": "",
+        "label": label,
+        "target": "",
+        "detail": detail,
+        "path": "",
+        "childCount": 0,
+        "action": "",
+        "provider": "",
+        "score": i,
+        "section": ""
+      });
     }
     layoutSerial += 1;
     if (displayModel.count === 0)
@@ -793,9 +867,9 @@ Item {
     else if (selectedIndex < 0)
       selectedIndex = 0;
     Qt.callLater(function () {
-        if (displayModel.count > 0)
-          root.revealCursor();
-      });
+      if (displayModel.count > 0)
+        root.revealCursor();
+    });
   }
 
   function rebuildDisplay() {
@@ -846,42 +920,62 @@ Item {
         var calcResult = MenuModel.calcEvaluate(query);
         if (calcResult !== null) {
           rows.unshift({
-              "itemId": "calc.result",
-              "kind": "calc",
-              "icon": "",
-              "iconFont": "",
-              "appIcon": "",
-              "appId": "",
-              "label": "= " + String(calcResult),
-              "target": "",
-              "detail": "Copy result",
-              "path": "",
-              "childCount": 0,
-              "action": "",
-              "provider": "",
-              "score": -1e15,
-              "section": ""
-            });
+            "itemId": "calc.result",
+            "kind": "calc",
+            "icon": "",
+            "iconFont": "",
+            "appIcon": "",
+            "appId": "",
+            "label": "= " + String(calcResult),
+            "target": "",
+            "detail": "Copy result",
+            "path": "",
+            "childCount": 0,
+            "action": "",
+            "provider": "",
+            "score": -1e15,
+            "section": ""
+          });
         }
         var engine = root.searchEngineTemplate();
         var engineHost = engine.url.split("/")[2] || engine.name;
         rows.push({
-            "itemId": "search.web",
+          "itemId": "search.web",
+          "kind": "action",
+          "icon": "",
+          "iconFont": "JetBrainsMono Nerd Font",
+          "appIcon": "",
+          "appId": "",
+          "label": "Search " + engine.name,
+          "target": "",
+          "detail": "'" + query + "' on " + engineHost,
+          "path": "",
+          "childCount": 0,
+          "action": "omarchy-launch-webapp '" + root.searchEngineUrl(query) + "'",
+          "provider": "",
+          "score": 1e15,
+          "section": ""
+        });
+        if (root.sendToAgentEnabled && root.defaultAgentRaw) {
+          var agent = root.agentEntry();
+          rows.push({
+            "itemId": "agent.prompt",
             "kind": "action",
-            "icon": "",
-            "iconFont": "JetBrainsMono Nerd Font",
+            "icon": agent ? agent.icon : "󰚩",
+            "iconFont": agent && agent.iconFont ? agent.iconFont : "omarchy",
             "appIcon": "",
             "appId": "",
-            "label": "Search " + engine.name,
+            "label": "Send to " + root.agentName(),
             "target": "",
-            "detail": "'" + query + "' on " + engineHost,
+            "detail": "'" + query + "'",
             "path": "",
             "childCount": 0,
-            "action": "omarchy-launch-webapp '" + root.searchEngineUrl(query) + "'",
+            "action": root.agentCommand(query),
             "provider": "",
             "score": 1e15,
             "section": ""
           });
+        }
       }
     } else {
       for (var j = 0; j < root.itemOrder.length; j++) {
@@ -897,20 +991,20 @@ Item {
       // Keep the Apps menu alphabetical independently of provider refreshes.
       if (active === "apps") {
         rows.sort(function (a, b) {
-            var aLabel = String(a.label || "").toLowerCase();
-            var bLabel = String(b.label || "").toLowerCase();
-            if (aLabel < bLabel)
-              return -1;
-            if (aLabel > bLabel)
-              return 1;
-            var aId = String(a.itemId || "");
-            var bId = String(b.itemId || "");
-            if (aId < bId)
-              return -1;
-            if (aId > bId)
-              return 1;
-            return 0;
-          });
+          var aLabel = String(a.label || "").toLowerCase();
+          var bLabel = String(b.label || "").toLowerCase();
+          if (aLabel < bLabel)
+            return -1;
+          if (aLabel > bLabel)
+            return 1;
+          var aId = String(a.itemId || "");
+          var bId = String(b.itemId || "");
+          if (aId < bId)
+            return -1;
+          if (aId > bId)
+            return 1;
+          return 0;
+        });
       }
     }
     for (var k = 0; k < rows.length; k++)
@@ -923,9 +1017,9 @@ Item {
     else if (selectedIndex < 0)
       selectedIndex = 0;
     Qt.callLater(function () {
-        if (displayModel.count > 0)
-          root.revealCursor();
-      });
+      if (displayModel.count > 0)
+        root.revealCursor();
+    });
   }
 
   // Contain alone parks the cursor row flush with the viewport edge, hiding
@@ -1026,6 +1120,15 @@ Item {
       if (index < 0 || index >= displayModel.count)
         return;
       var picked = displayModel.get(index);
+      if (root.mode === "keybindings") {
+        var kbEntry = root.keybindingsEntries[Number(picked.itemId.substring(6))];
+        applySerial = requestSerial;
+        opened = false;
+        filterText = "";
+        if (kbEntry && kbEntry.dispatcher)
+          Quickshell.execDetached([root.omarchyPath + "/bin/omarchy-menu-keybindings", "--dispatch", kbEntry.dispatcher, kbEntry.arg]);
+        return;
+      }
       root.applyDmenuSelection(picked.detail ? picked.label + "\t" + picked.detail : picked.label);
       return;
     }
@@ -1076,8 +1179,8 @@ Item {
     deleteConfirm.selectedIndex = 1;
     root.disarmPointer();
     Qt.callLater(function () {
-        keyCatcher.forceActiveFocus();
-      });
+      keyCatcher.forceActiveFocus();
+    });
   }
 
   function confirmDelete() {
@@ -1142,8 +1245,8 @@ Item {
     if (root.appLibrary)
       root.appLibrary.refreshIcons();
     Qt.callLater(function () {
-        keyCatcher.forceActiveFocus();
-      });
+      keyCatcher.forceActiveFocus();
+    });
   }
 
   function openDmenu(payload) {
@@ -1166,8 +1269,52 @@ Item {
     opened = true;
     rebuildDisplay();
     Qt.callLater(function () {
-        keyCatcher.forceActiveFocus();
-      });
+      keyCatcher.forceActiveFocus();
+    });
+  }
+
+  function keybindingsTitle() {
+    var entry = root.item("learn.keybindings");
+    return (entry && entry.label) ? entry.label : "Keybindings";
+  }
+
+  function refreshKeybindings() {
+    if (keybindingsProc.running) {
+      root.keybindingsRefreshPending = true;
+      return;
+    }
+    root.keybindingsRefreshPending = false;
+    keybindingsProc.collected = "";
+    keybindingsProc.command = [root.omarchyPath + "/bin/omarchy-menu-keybindings", "--records"];
+    keybindingsProc.running = true;
+  }
+
+  function openKeybindings() {
+    requestSerial += 1;
+    mode = "keybindings";
+    dmenuPrompt = root.keybindingsTitle();
+    dmenuOptions = root.keybindingsOptions;
+    selectionFile = "";
+    doneFile = "";
+    requestActive = false;
+    dmenuWidth = 800;
+    dmenuMaxHeight = 500;
+    activeMenu = "root";
+    navStack = [];
+    filterText = "";
+    selectedIndex = 0;
+    cursorActive = true;
+    panel.cardTop = -1;
+    panel.maxRowsHeight = -1;
+    root.disarmPointer();
+    root.loadConfigs();
+    opened = true;
+    rebuildDisplay();
+    keybindingsPreloadTimer.stop();
+    root.refreshKeybindings();
+    Qt.callLater(function () {
+      keyCatcher.forceActiveFocus();
+    });
   }
   ListModel {
     id: displayModel
@@ -1249,6 +1396,69 @@ Item {
     }
   }
 
+  // Keep keybinding records warm so the keybindings menu opens with rows on
+  // the first frame and refreshes on Hyprland config/layout changes.
+  Process {
+    id: keybindingsProc
+    property string collected: ""
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: keybindingsProc.collected = text
+    }
+    onExited: function (exitCode, exitStatus) {
+      if (exitCode === 0 && exitStatus === 0 && keybindingsProc.collected.length > 0) {
+        var firstLoad = !root.keybindingsLoaded;
+        if (keybindingsProc.collected !== root.keybindingsRaw) {
+          var parsed = MenuModel.parseKeybindingsRecords(keybindingsProc.collected);
+          root.keybindingsRaw = keybindingsProc.collected;
+          root.keybindingsEntries = parsed.entries;
+          root.keybindingsOptions = parsed.options;
+          root.keybindingsLoaded = true;
+          if (root.opened && root.mode === "keybindings") {
+            if (firstLoad) {
+              panel.cardTop = -1;
+              panel.maxRowsHeight = -1;
+            }
+            root.dmenuOptions = root.keybindingsOptions;
+            root.rebuildDisplay();
+          }
+        } else if (firstLoad) {
+          root.keybindingsLoaded = true;
+        }
+      }
+      if (root.keybindingsRefreshPending)
+        Qt.callLater(function () {
+          root.refreshKeybindings();
+        });
+    }
+  }
+
+  Timer {
+    id: keybindingsPreloadTimer
+    interval: 1000
+    repeat: false
+    running: true
+    onTriggered: root.refreshKeybindings()
+  }
+
+  Timer {
+    id: keybindingsRefreshTimer
+    interval: 250
+    repeat: false
+    onTriggered: root.refreshKeybindings()
+  }
+
+  Connections {
+    target: Hyprland
+    function onRawEvent(event) {
+      if (!event || !event.name)
+        return;
+      var name = String(event.name);
+      if (name === "configreloaded" || name.indexOf("activelayout") !== -1)
+        keybindingsRefreshTimer.restart();
+    }
+  }
+
   PointerMoveGate {
     id: pointerGate
     referenceItem: card
@@ -1293,24 +1503,31 @@ Item {
   function killProc(proc) {
     try {
       proc.signal(9);
-    } catch (e) {
-    }
+    } catch (e) {}
     proc.running = false;
   }
 
   function loadConfigs() {
     if (configProc.running)
       return;
-    root.configQueue = [{
+    root.configQueue = [
+      {
         "kind": "engine",
         "path": Quickshell.env("HOME") + "/.config/omarchy/menu.json"
-      }, {
+      },
+      {
+        "kind": "agent",
+        "path": Quickshell.env("HOME") + "/.config/omarchy/defaults/agent"
+      },
+      {
         "kind": "default",
         "path": root.defaultMenuPath
-      }, {
+      },
+      {
         "kind": "user",
         "path": root.userMenuPath
-      }];
+      }
+    ];
     root.nextConfig();
   }
 
@@ -1335,6 +1552,13 @@ Item {
         return;
       root.engineRaw = engineText;
       root.loadEngineConfig(root.engineRaw);
+      return;
+    }
+    if (kind === "agent") {
+      var agentId = ok ? String(raw || "").trim() : "";
+      if (agentId === root.defaultAgentRaw)
+        return;
+      root.defaultAgentRaw = agentId;
       return;
     }
     if (!ok) {
@@ -1483,8 +1707,8 @@ Item {
       if (exitCode !== 0 || exitStatus !== 0) {
         if (root.guardsPending)
           Qt.callLater(function () {
-              root.evaluateGuards();
-            });
+            root.evaluateGuards();
+          });
         return;
       }
       var nextWhen = ({});
@@ -1517,8 +1741,8 @@ Item {
       // process is settled before its command is set again.
       if (root.guardsPending)
         Qt.callLater(function () {
-            root.evaluateGuards();
-          });
+          root.evaluateGuards();
+        });
     }
   }
   PanelWindow {
@@ -1580,8 +1804,7 @@ Item {
 
       MouseArea {
         anchors.fill: parent
-        onClicked: {
-        }
+        onClicked: {}
       }
 
       Item {
@@ -1713,7 +1936,7 @@ Item {
             opacity: root.filterText ? 1 : 0.58
             font.family: root.fontFamily
             font.pixelSize: Style.font.heading
-            elide: Text.ElideRight
+            elide: root.filterText ? Text.ElideLeft : Text.ElideRight
           }
         }
 
@@ -1892,9 +2115,9 @@ Item {
                 hoverEnabled: true
                 cursorShape: Qt.PointingHandCursor
                 onEntered: root.selectFromPointer(row.index, row, {
-                    "x": mouseArea.mouseX,
-                    "y": mouseArea.mouseY
-                  })
+                  "x": mouseArea.mouseX,
+                  "y": mouseArea.mouseY
+                })
                 onPositionChanged: function (mouse) {
                   root.selectFromPointer(row.index, row, mouse);
                 }
@@ -1976,9 +2199,9 @@ Item {
                 hoverEnabled: true
                 cursorShape: Qt.PointingHandCursor
                 onEntered: root.selectFromPointer(cell.index, cell, {
-                    "x": cellMouse.mouseX,
-                    "y": cellMouse.mouseY
-                  })
+                  "x": cellMouse.mouseX,
+                  "y": cellMouse.mouseY
+                })
                 onPositionChanged: function (mouse) {
                   root.selectFromPointer(cell.index, cell, mouse);
                 }
