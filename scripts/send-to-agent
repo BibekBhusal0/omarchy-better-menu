@@ -1,0 +1,57 @@
+#!/bin/bash
+# Launch the configured agent and paste a menu query into its prompt input.
+# Usage: send-to-agent <omarchy-bin> <home> <dir> <byte-count>
+# The query arrives on stdin as <byte-count> bytes so it never appears in a
+# process argument. It is copied to the clipboard and pasted once the agent's
+# terminal takes focus.
+set -euo pipefail
+
+omarchy=${1:?omarchy binary required}
+home=${2:?home required}
+dir=${3:?directory required}
+count=${4:?byte count required}
+
+[[ "$omarchy" == /* && -x "$omarchy" ]] || exit 1
+[[ "$home" == /* && -d "$home" ]] || exit 1
+[[ "$dir" == /* && -d "$dir" ]] || exit 1
+[[ "$count" =~ ^[0-9]+$ ]] || exit 1
+(( count > 0 && count <= 65536 )) || exit 1
+
+query=$(/usr/bin/head -c "$count") || exit 1
+[[ -n "$query" ]] || exit 1
+(( ${#query} <= 65536 )) || exit 1
+
+# Clipboard paste keeps the text byte-exact (Unicode-safe). Both ends read and
+# write stdin, so the query stays out of every argument list.
+printf '%s' "$query" | /usr/bin/wl-copy || exit 1
+
+before=$(/usr/bin/hyprctl activewindow -j 2>/dev/null | /usr/bin/jq -r '.address // ""' 2>/dev/null || true)
+
+cd -- "$dir" 2>/dev/null || cd -- "$home" || exit 1
+# omarchy-agent moves a launch from exactly $HOME into ~/Work. Starting in home
+# has to stay home, and $HOME/ names the same place without matching that check.
+if [[ "$PWD" == "$home" ]]; then
+  export PWD="$home/"
+fi
+"$omarchy" agent >/dev/null 2>&1 &
+disown 2>/dev/null || true
+
+# Wait for the agent's terminal to take focus. A window that is not tagged as a
+# terminal never receives the paste, so the query cannot land in another app.
+addr=""
+for ((i = 0; i < 60; i++)); do
+  window=$(/usr/bin/hyprctl activewindow -j 2>/dev/null || true)
+  cur=$(printf '%s' "$window" | /usr/bin/jq -r '.address // ""' 2>/dev/null || true)
+  terminal=$(printf '%s' "$window" | /usr/bin/jq -r '[(.tags // [])[] | sub("\\*$"; "")] | index("terminal") != null' 2>/dev/null || true)
+  if [[ -n "$cur" && "$cur" != "$before" && "$terminal" == "true" ]]; then
+    addr=$cur
+    break
+  fi
+  /usr/bin/sleep 0.1
+done
+
+[[ -n "$addr" ]] || exit 0
+
+/usr/bin/hyprctl dispatch focuswindow "address:$addr" >/dev/null 2>&1 || true
+/usr/bin/sleep 0.8
+/usr/bin/hyprctl dispatch 'o.universal_paste' >/dev/null 2>&1 || true

@@ -252,16 +252,22 @@ Item {
       return raw;
     return home + "/" + raw;
   }
-  function agentCommand(query) {
-    var home = Quickshell.env("HOME");
-    var dir = root.agentDirectory();
-    var command = "cd " + Util.shellQuote(dir) + " 2>/dev/null || cd " + Util.shellQuote(home) + "; ";
-    // omarchy-agent moves a launch whose PWD is exactly $HOME into ~/Work.
-    // A start directory of home has to stay home, and $HOME/ names the same
-    // place without matching that check.
-    command += "if [ \"$PWD\" = " + Util.shellQuote(home) + " ]; then export PWD=" + Util.shellQuote(home + "/") + "; fi; ";
-    command += "omarchy agent prompt " + Util.shellQuote(query);
-    return command;
+  // The query goes over stdin, not in an argument list, then gets pasted into
+  // the agent's prompt input once its terminal takes focus. Omarchy launches
+  // agents with tool-approval prompts disabled, so the agent opens unattended.
+  function launchAgent(query) {
+    var text = String(query || "");
+    if (!text)
+      return;
+    var base = String(root.omarchyPath || "");
+    if (base.length === 0)
+      base = "/usr/share/omarchy";
+    if (agentProc.running)
+      root.killProc(agentProc);
+    root.pendingAgentQuery = text;
+    agentProc.command = [root.agentScriptPath, base + "/bin/omarchy", Quickshell.env("HOME"), root.agentDirectory(), String(root.utf8Length(text))];
+    agentProc.running = true;
+    agentWatchdog.restart();
   }
 
   FileView {
@@ -361,7 +367,9 @@ Item {
   property int cardHeight: root.dmenuActive ? Math.min(contentMargin * 2 + headerHeight + (mode === "input" ? 0 : contentSpacing + visibleRowsHeight), panel.height - Style.gapsOut * 2) : Math.min(contentMargin * 2 + headerHeight + contentSpacing + visibleRowsHeight, panel.height - Style.gapsOut * 2)
 
   readonly property string writeScriptPath: Qt.resolvedUrl("scripts/write-result").toString().replace(/^file:\/\//, "")
+  readonly property string agentScriptPath: Qt.resolvedUrl("scripts/send-to-agent").toString().replace(/^file:\/\//, "")
   property string pendingSelection: ""
+  property string pendingAgentQuery: ""
   property bool pendingHasSelection: false
 
   function safeSelectionText(s) {
@@ -970,7 +978,7 @@ Item {
             "detail": "'" + query + "'",
             "path": "",
             "childCount": 0,
-            "action": root.agentCommand(query),
+            "action": "",
             "provider": "",
             "score": 1e15,
             "section": ""
@@ -1210,7 +1218,14 @@ Item {
     }
     applySerial = requestSerial;
     opened = false;
+    var query = root.filterText.trim();
     filterText = "";
+    // The agent row keeps its query out of the action string, so hand it to
+    // the launch helper over stdin instead.
+    if (id === "agent.prompt") {
+      root.launchAgent(query);
+      return;
+    }
     root.runAction(action);
   }
 
@@ -1393,6 +1408,31 @@ Item {
     onExited: {
       if (root.applySerial === root.requestSerial)
         root.opened = false;
+    }
+  }
+
+  Process {
+    id: agentProc
+    stdinEnabled: true
+    onStarted: {
+      agentProc.write(root.pendingAgentQuery);
+      root.pendingAgentQuery = "";
+    }
+    onExited: {
+      agentWatchdog.stop();
+      root.pendingAgentQuery = "";
+    }
+  }
+
+  // A helper that never exits (for example a write that did not reach its
+  // stdin) must not keep a query in memory forever.
+  Timer {
+    id: agentWatchdog
+    interval: 15000
+    repeat: false
+    onTriggered: {
+      if (agentProc.running)
+        root.killProc(agentProc);
     }
   }
 
