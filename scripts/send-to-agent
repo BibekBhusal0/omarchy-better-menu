@@ -2,8 +2,8 @@
 # Launch the configured agent and paste a menu query into its prompt input.
 # Usage: send-to-agent <omarchy-bin> <home> <dir> <byte-count>
 # The query arrives on stdin as <byte-count> bytes so it never appears in a
-# process argument. It is copied to the clipboard and pasted once the agent's
-# terminal takes focus.
+# process argument. It is copied to the clipboard and pasted into the agent's
+# own window, addressed by window id, so it cannot land in another window.
 set -euo pipefail
 
 omarchy=${1:?omarchy binary required}
@@ -25,7 +25,10 @@ query=$(/usr/bin/head -c "$count") || exit 1
 # write stdin, so the query stays out of every argument list.
 printf '%s' "$query" | /usr/bin/wl-copy || exit 1
 
-before=$(/usr/bin/hyprctl activewindow -j 2>/dev/null | /usr/bin/jq -r '.address // ""' 2>/dev/null || true)
+# Every agent window carries this app-id (omarchy-agent passes it to
+# omarchy-launch-tui), so a window with it that appears now is this launch's.
+app_id=org.omarchy.agent
+before=$(/usr/bin/hyprctl -j clients 2>/dev/null | /usr/bin/jq -r '.[].address' 2>/dev/null || true)
 
 cd -- "$dir" 2>/dev/null || cd -- "$home" || exit 1
 # omarchy-agent moves a launch from exactly $HOME into ~/Work. Starting in home
@@ -36,15 +39,15 @@ fi
 "$omarchy" agent >/dev/null 2>&1 &
 disown 2>/dev/null || true
 
-# Wait for the agent's terminal to take focus. A window that is not tagged as a
-# terminal never receives the paste, so the query cannot land in another app.
+# Only a window that did not exist before this launch and that carries the
+# agent's app-id is a candidate; nothing else can receive the query.
 addr=""
 for ((i = 0; i < 60; i++)); do
-  window=$(/usr/bin/hyprctl activewindow -j 2>/dev/null || true)
-  cur=$(printf '%s' "$window" | /usr/bin/jq -r '.address // ""' 2>/dev/null || true)
-  terminal=$(printf '%s' "$window" | /usr/bin/jq -r '[(.tags // [])[] | sub("\\*$"; "")] | index("terminal") != null' 2>/dev/null || true)
-  if [[ -n "$cur" && "$cur" != "$before" && "$terminal" == "true" ]]; then
-    addr=$cur
+  addr=$(/usr/bin/hyprctl -j clients 2>/dev/null | /usr/bin/jq -r --arg app "$app_id" --arg open "$before" '
+    ($open | split("\n")) as $seen
+    | .[] | select(.class == $app) | select(.address as $a | $seen | index($a) | not)
+    | .address' 2>/dev/null | /usr/bin/head -1)
+  if [[ -n "$addr" ]]; then
     break
   fi
   /usr/bin/sleep 0.1
@@ -52,6 +55,17 @@ done
 
 [[ -n "$addr" ]] || exit 0
 
-/usr/bin/hyprctl dispatch focuswindow "address:$addr" >/dev/null 2>&1 || true
+# The prompt input takes the paste once the agent has drawn its UI. Waiting is
+# safe now: the keys go to this window's id, so a window closed meanwhile is the
+# only thing that can go wrong, and then nothing receives them.
 /usr/bin/sleep 0.8
-/usr/bin/hyprctl dispatch 'o.universal_paste' >/dev/null 2>&1 || true
+
+# Ctrl+Shift+V is what universal paste uses in a terminal. Hyprland points the
+# keyboard at the named window for the keystroke and restores focus after, so
+# this reaches the agent even while another window is focused.
+paste_key() {
+  /usr/bin/hyprctl dispatch "hl.dsp.send_key_state({ mods = 'CTRL SHIFT', key = 'V', state = '$1', window = 'address:$addr' })" >/dev/null 2>&1 || true
+}
+paste_key down
+/usr/bin/sleep 0.05
+paste_key up
