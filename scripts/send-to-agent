@@ -2,8 +2,9 @@
 # Launch the configured agent and paste a menu query into its prompt input.
 # Usage: send-to-agent <omarchy-bin> <home> <dir> <byte-count>
 # The query arrives on stdin as <byte-count> bytes so it never appears in a
-# process argument. It is copied to the clipboard and pasted into the agent's
-# own window, addressed by window id, so it cannot land in another window.
+# process argument. It is copied to the clipboard and pasted into the one agent
+# window this launch opens, addressed by window id, so it cannot land in another
+# window, and nothing is pasted when that window cannot be told apart.
 set -euo pipefail
 
 omarchy=${1:?omarchy binary required}
@@ -25,10 +26,10 @@ query=$(/usr/bin/head -c "$count") || exit 1
 # write stdin, so the query stays out of every argument list.
 printf '%s' "$query" | /usr/bin/wl-copy || exit 1
 
-# Every agent window carries this app-id (omarchy-agent passes it to
-# omarchy-launch-tui), so a window with it that appears now is this launch's.
-app_id=org.omarchy.agent
-before=$(/usr/bin/hyprctl -j clients 2>/dev/null | /usr/bin/jq -r '.[].address' 2>/dev/null || true)
+# Which windows are new decides both the target and its uniqueness, so a
+# snapshot that fails ends the run: without it, agent windows already open would
+# count as this launch's.
+before=$(/usr/bin/hyprctl -j clients 2>/dev/null | /usr/bin/jq -ce 'map(.address)') || exit 0
 
 cd -- "$dir" 2>/dev/null || cd -- "$home" || exit 1
 # omarchy-agent moves a launch from exactly $HOME into ~/Work. Starting in home
@@ -37,23 +38,38 @@ if [[ "$PWD" == "$home" ]]; then
   export PWD="$home/"
 fi
 "$omarchy" agent >/dev/null 2>&1 &
-disown 2>/dev/null || true
+launcher=$!
 
-# Only a window that did not exist before this launch and that carries the
-# agent's app-id is a candidate; nothing else can receive the query.
+# Every agent window carries one shared app-id (omarchy-agent passes it to
+# omarchy-launch-tui), so the launch is pinned down by exclusion instead: paste
+# only when exactly one agent window that did not exist before has appeared. A
+# second one means another launch is running at the same time, and then no
+# window can be called this launch's.
 addr=""
 for ((i = 0; i < 60; i++)); do
-  addr=$(/usr/bin/hyprctl -j clients 2>/dev/null | /usr/bin/jq -r --arg app "$app_id" --arg open "$before" '
-    ($open | split("\n")) as $seen
-    | .[] | select(.class == $app) | select(.address as $a | $seen | index($a) | not)
-    | .address' 2>/dev/null | /usr/bin/head -1)
-  if [[ -n "$addr" ]]; then
+  fresh=$(/usr/bin/hyprctl -j clients 2>/dev/null | /usr/bin/jq -r --argjson open "$before" '
+    map(select(.class == "org.omarchy.agent") | select(.address as $a | $open | index($a) | not))
+    | "\(length) \(.[0].address // "")"') || exit 0
+  count=${fresh%% *}
+  first=${fresh#* }
+  [[ "$count" =~ ^[0-9]+$ ]] || exit 0
+  if (( count > 1 )); then
+    exit 0
+  fi
+  if (( count == 1 )) && [[ -n "$first" ]]; then
+    addr=$first
     break
   fi
   /usr/bin/sleep 0.1
 done
 
 [[ -n "$addr" ]] || exit 0
+
+# A launcher that has already finished opened its window; one that failed opened
+# nothing, so the window that appeared belongs to someone else.
+if ! kill -0 "$launcher" 2>/dev/null; then
+  wait "$launcher" || exit 0
+fi
 
 # The prompt input takes the paste once the agent has drawn its UI. Waiting is
 # safe now: the keys go to this window's id, so a window closed meanwhile is the
