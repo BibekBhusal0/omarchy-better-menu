@@ -4,7 +4,8 @@
 # The query arrives on stdin as <byte-count> bytes so it never appears in a
 # process argument. It is copied to the clipboard and pasted into the one agent
 # window this launch opens, addressed by window id, so it cannot land in another
-# window, and nothing is pasted when that window cannot be told apart.
+# window, and nothing is pasted when that window or the query cannot be pinned
+# down.
 set -euo pipefail
 
 omarchy=${1:?omarchy binary required}
@@ -26,11 +27,6 @@ query=$(/usr/bin/head -c "$count") || exit 1
 # write stdin, so the query stays out of every argument list.
 printf '%s' "$query" | /usr/bin/wl-copy || exit 1
 
-# Which windows are new decides both the target and its uniqueness, so a
-# snapshot that fails ends the run: without it, agent windows already open would
-# count as this launch's.
-before=$(/usr/bin/hyprctl -j clients 2>/dev/null | /usr/bin/jq -ce 'map(.address)') || exit 0
-
 cd -- "$dir" 2>/dev/null || cd -- "$home" || exit 1
 # omarchy-agent moves a launch from exactly $HOME into ~/Work. Starting in home
 # has to stay home, and $HOME/ names the same place without matching that check.
@@ -40,15 +36,16 @@ fi
 "$omarchy" agent >/dev/null 2>&1 &
 launcher=$!
 
-# Every agent window carries one shared app-id (omarchy-agent passes it to
-# omarchy-launch-tui), so the launch is pinned down by exclusion instead: paste
-# only when exactly one agent window that did not exist before has appeared. A
-# second one means another launch is running at the same time, and then no
-# window can be called this launch's.
+# The launch keeps one pid the whole way (omarchy agent execs omarchy-launch-tui,
+# which execs omarchy-launch-terminal, which execs setsid uwsm-app, and uwsm-app
+# execs rather than forks), so the agent window carries the pid of the process
+# started here. That pid is this request, not a window that happened to appear at
+# the same time, and a second window under the pid (a terminal that multiplexes)
+# makes the target ambiguous.
 addr=""
 for ((i = 0; i < 60; i++)); do
-  fresh=$(/usr/bin/hyprctl -j clients 2>/dev/null | /usr/bin/jq -r --argjson open "$before" '
-    map(select(.class == "org.omarchy.agent") | select(.address as $a | $open | index($a) | not))
+  fresh=$(/usr/bin/hyprctl -j clients 2>/dev/null | /usr/bin/jq -r --argjson pid "$launcher" '
+    map(select(.class == "org.omarchy.agent" and .pid == $pid))
     | "\(length) \(.[0].address // "")"') || exit 0
   count=${fresh%% *}
   first=${fresh#* }
@@ -65,16 +62,18 @@ done
 
 [[ -n "$addr" ]] || exit 0
 
-# A launcher that has already finished opened its window; one that failed opened
-# nothing, so the window that appeared belongs to someone else.
-if ! kill -0 "$launcher" 2>/dev/null; then
-  wait "$launcher" || exit 0
-fi
-
 # The prompt input takes the paste once the agent has drawn its UI. Waiting is
 # safe now: the keys go to this window's id, so a window closed meanwhile is the
 # only thing that can go wrong, and then nothing receives them.
 /usr/bin/sleep 0.8
+
+# The clipboard belongs to the whole session, so the paste is bound to the query
+# by confirming, at the keystroke, that the query is still what the clipboard
+# holds. Something copied in the meantime means no paste at all rather than the
+# wrong text going to the agent.
+if ! /usr/bin/cmp -s <(printf '%s' "$query") <(/usr/bin/wl-paste --no-newline 2>/dev/null); then
+  exit 0
+fi
 
 # Ctrl+Shift+V is what universal paste uses in a terminal. Hyprland points the
 # keyboard at the named window for the keystroke and restores focus after, so
