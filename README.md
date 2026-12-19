@@ -38,7 +38,7 @@ The same file controls the agent row. It is enabled by default, and the agent is
 
 `sendToAgent` set to `false` hides the row. `agentDirectory` is where the agent starts; it defaults to `~`, accepts `~/...` and absolute paths, and relative values resolve under your home directory.
 
-Selecting the row starts `omarchy agent` from that directory. The query is copied to the clipboard and pasted into the window that launch opened. Nothing is pasted if that window cannot be identified or if the clipboard changed in the meantime, so the text never goes to another window and something else is never pasted in its place. The query still never appears in a process argument list. Agents that open outside a terminal leave the query on the clipboard to paste. This replaces the clipboard, and the agent runs in the same unattended mode as Omarchy's agent keybinding, which disables its tool-approval prompts.
+Selecting the row starts `omarchy agent` from that directory. The query goes onto the clipboard only in the instant before it is pasted into the window that launch opened, with the plugin holding the clipboard itself so another copy cannot replace it while the agent starts. Nothing is pasted if the window cannot be identified or the clipboard is taken first, so the text never goes to another window and something else is never pasted in its place. The query never appears in a process argument list and is not recorded in clipboard history. Agents that open outside a terminal leave the query on the clipboard to paste by hand. This replaces the clipboard, and the agent runs in the same unattended mode as Omarchy's agent keybinding, which disables its tool-approval prompts.
 
 ## Notes
 
